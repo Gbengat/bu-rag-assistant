@@ -2,15 +2,54 @@ import streamlit as st
 import faiss
 import numpy as np
 import os
+import re
 import requests
+from io import BytesIO
+from urllib.parse import urljoin
+from bs4 import BeautifulSoup
 from pypdf import PdfReader
 from sentence_transformers import SentenceTransformer
 
 st.set_page_config(
     page_title="Babcock University Knowledge Base",
     page_icon="🎓",
-    layout="centered"
+    layout="centered",
+    initial_sidebar_state="collapsed"
 )
+
+# ---------------------------------------------------------
+# OFFICIAL DIRECT PDF SOURCES
+# ---------------------------------------------------------
+EMPLOYEE_HANDBOOK_URL = (
+    "https://babcock.edu.ng/storage/media/76d9d8ae-a1e7-4ed5-bf7f-68e8dc9e3a09.pdf"
+)
+
+# ---------------------------------------------------------
+# ACADEMIC & BABCOCK ACRONYM EXPANSION
+# ---------------------------------------------------------
+ACRONYM_MAP = {
+    r"\bAL\b": "Assistant Lecturer",
+    r"\bGA\b": "Graduate Assistant",
+    r"\bLII\b|\bL2\b": "Lecturer II",
+    r"\bLI\b|\bL1\b": "Lecturer I",
+    r"\bSL\b": "Senior Lecturer",
+    r"\bAP\b": "Associate Professor",
+    r"\bHOD\b": "Head of Department",
+    r"\bFA\b": "Failure due to Attendance (FA)",
+    r"\bPG\b": "Postgraduate",
+    r"\bBU\b": "Babcock University",
+    r"\bA&PC\b|\bAPC\b": "Appointments and Promotions Committee",
+    r"\bHR\b": "Human Resources",
+    r"\bCGPA\b": "Cumulative Grade Point Average (CGPA)",
+    r"\bSPEAM\b":"Senate Panel on Examination and Academic Misconduct"
+}
+
+def expand_query(text):
+    """Expands Babcock/academic abbreviations so FAISS finds better semantic matches."""
+    expanded = text
+    for pattern, full_term in ACRONYM_MAP.items():
+        expanded = re.sub(pattern, full_term, expanded, flags=re.IGNORECASE)
+    return expanded
 
 # ---------------------------------------------------------
 # HEADER WITH LOGO ON THE LEFT
@@ -37,7 +76,44 @@ with col_title:
 st.divider()
 
 # ---------------------------------------------------------
-# EXPANDED DEFAULT BABCOCK POLICIES & KNOWLEDGE BASE
+# TITLE / HONORIFIC WELCOME GATE (Runs before loading models)
+# ---------------------------------------------------------
+if "user_title" not in st.session_state:
+    st.markdown("### Welcome! How may I address you?")
+    with st.form("title_form"):
+        choice = st.selectbox(
+            "Select a preferred title:",
+            ["Prof.", "Dr.", "Sir", "Ma", "Mr.", "Mrs.", "Ms.", "Other (type below)"]
+        )
+        custom_title = st.text_input(
+            "Or enter a custom title / name (optional):",
+            placeholder="e.g., Pastor, Elder, Chief"
+        )
+        proceed = st.form_submit_button("Enter Knowledge Base", type="primary")
+
+    if proceed:
+        st.session_state["user_title"] = (
+            custom_title.strip()
+            if (choice == "Other (type below)" or custom_title.strip())
+            else choice
+        )
+        st.rerun()
+
+    st.markdown(
+        """
+        <hr style="margin-top: 50px; margin-bottom: 10px;">
+        <p style="text-align: center; color: gray; font-size: 13px;">
+            © COSC947 NLP 2026. All Rights Reserved.
+        </p>
+        """,
+        unsafe_allow_html=True
+    )
+    st.stop()
+
+user_title = st.session_state["user_title"]
+
+# ---------------------------------------------------------
+# DEFAULT BABCOCK POLICIES & KNOWLEDGE BASE
 # ---------------------------------------------------------
 DEFAULT_DOCS = [
     {
@@ -92,6 +168,18 @@ DEFAULT_DOCS = [
         "source": "Student Life, Dress Code & Conduct",
         "text": "As a faith-based institution, Babcock University enforces a modest dress code, Chapel/worship attendance, hall residency regulations, and a strict zero-tolerance policy on alcohol, tobacco, illicit drugs, and violence on campus."
     },
+    {
+        "source": "Faculty & Staff Handbook (Employment & Conduct)",
+        "text": "All faculty and staff of Babcock University are expected to uphold the Seventh-day Adventist Christian values, ethics, and mission of the institution. Staff must maintain professional conduct, punctuality, modest dress code, and loyalty to university policies both on and off campus."
+    },
+    {
+        "source": "Faculty & Staff Handbook (Appointments, Promotion & Tenure)",
+        "text": "Academic appointments and promotions are evaluated based on teaching effectiveness, peer-reviewed research publications, community service, and institutional contribution. Advancement through ranks (Assistant Lecturer, Lecturer II, Lecturer I, Senior Lecturer, Associate Professor, and Professor) follows guidelines set by the Appointments and Promotions Committee (A&PC)."
+    },
+    {
+        "source": "Faculty & Staff Handbook (Leave & Welfare)",
+        "text": "Eligible faculty and staff (including Graduate Assistants, Assistant Lecturers, and senior faculty) are entitled to annual leave, sick leave, maternity/paternity leave, study leave, and sabbatical leave subject to approval by their Head of Department, Dean, and Human Resources."
+    },
 ]
 
 # ---------------------------------------------------------
@@ -106,24 +194,117 @@ def chunk_text(text, chunk_size=180, overlap=30):
             chunks.append(chunk)
     return chunks
 
+
+@st.cache_data(show_spinner=False)
+def fetch_direct_pdf(pdf_url, source_label="BU Employee Handbook 2021"):
+    """Downloads and chunks a direct PDF URL once and caches the result."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    extracted = []
+    try:
+        resp = requests.get(pdf_url, headers=headers, timeout=25)
+        resp.raise_for_status()
+        reader = PdfReader(BytesIO(resp.content))
+        for page_num, page in enumerate(reader.pages, start=1):
+            raw = page.extract_text() or ""
+            for chunk in chunk_text(raw):
+                extracted.append({
+                    "source": f"{source_label} (p. {page_num})",
+                    "text": chunk
+                })
+    except Exception:
+        return []
+    return extracted
+
+
+@st.cache_data(show_spinner=False)
+def auto_fetch_babcock_policies(page_url="https://babcock.edu.ng/policies", max_pdfs=5):
+    """Automatically scans Babcock's policies page once and caches the extracted PDF chunks."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    added_docs = []
+    found_urls = []
+
+    try:
+        resp = requests.get(page_url, headers=headers, timeout=15)
+        resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+        for a in soup.find_all("a", href=True):
+            href = a["href"]
+            if ".pdf" in href.lower():
+                full_url = urljoin(page_url, href)
+                if full_url not in found_urls:
+                    found_urls.append(full_url)
+    except Exception:
+        return []
+
+    for pdf_url in found_urls[:max_pdfs]:
+        try:
+            pdf_resp = requests.get(pdf_url, headers=headers, timeout=20)
+            pdf_resp.raise_for_status()
+            reader = PdfReader(BytesIO(pdf_resp.content))
+            filename = pdf_url.split("/")[-1].split("?")[0] or "babcock_policy.pdf"
+
+            for page_num, page in enumerate(reader.pages, start=1):
+                raw = page.extract_text() or ""
+                for chunk in chunk_text(raw):
+                    added_docs.append({
+                        "source": f"{filename} (p. {page_num})",
+                        "text": chunk
+                    })
+        except Exception:
+            continue
+
+    return added_docs
+
+
 @st.cache_resource
 def load_embedder():
     return SentenceTransformer("all-MiniLM-L6-v2")
 
+
 embedder = load_embedder()
 
-# Persistent knowledge base in session_state so uploaded bulletins stay added
+# Persistent knowledge base in session_state (auto-loads Employee Handbook on first run)
 if "docs" not in st.session_state:
     st.session_state["docs"] = list(DEFAULT_DOCS)
 if "uploaded_files_log" not in st.session_state:
     st.session_state["uploaded_files_log"] = []
+if "web_synced" not in st.session_state:
+    st.session_state["web_synced"] = False
+if "handbook_loaded" not in st.session_state:
+    with st.spinner("Loading Babcock Faculty & Staff Employee Handbook..."):
+        handbook_docs = fetch_direct_pdf(
+            EMPLOYEE_HANDBOOK_URL,
+            source_label="BU Employee Handbook 2021"
+        )
+        if handbook_docs:
+            st.session_state["docs"].extend(handbook_docs)
+            st.session_state["handbook_loaded"] = True
+        else:
+            st.session_state["handbook_loaded"] = False
 
 # ---------------------------------------------------------
-# SIDEBAR: UPLOAD BULLETINS & POLICIES
+# SIDEBAR: COLLAPSED BY DEFAULT (UPLOAD BULLETINS & STATUS)
 # ---------------------------------------------------------
 with st.sidebar:
     st.header("📚 Knowledge Base")
+    st.caption(f"Addressing you as: **{user_title}**")
+    if st.button("Change Title"):
+        st.session_state.pop("user_title", None)
+        st.rerun()
+
+    st.divider()
     st.caption(f"Currently indexed passages: **{len(st.session_state['docs'])}**")
+
+    if st.session_state["handbook_loaded"]:
+        st.caption("📘 Faculty & Staff Handbook: **Loaded automatically**")
+    else:
+        st.caption("📘 Faculty & Staff Handbook: **Summary fallback active**")
+
+    if st.session_state["web_synced"]:
+        st.caption("🌐 Policy Hub sync: **Synced with babcock.edu.ng**")
+    else:
+        st.caption("🌐 Policy Hub sync: **Auto-syncs when needed**")
 
     uploaded_files = st.file_uploader(
         "Upload Bulletins or Policy Files (PDF / TXT)",
@@ -166,13 +347,15 @@ with st.sidebar:
         for fname in st.session_state["uploaded_files_log"]:
             st.write(f"• {fname}")
 
+    st.divider()
+    top_k = st.slider("Passages to retrieve", 1, 5, 3)
+
     if st.button("Reset to Default Policies"):
         st.session_state["docs"] = list(DEFAULT_DOCS)
         st.session_state["uploaded_files_log"] = []
+        st.session_state["web_synced"] = False
+        st.session_state.pop("handbook_loaded", None)
         st.rerun()
-
-    st.divider()
-    top_k = st.slider("Passages to retrieve", 1, 5, 3)
 
 # ---------------------------------------------------------
 # BUILD FAISS INDEX
@@ -188,14 +371,32 @@ index.add(embeddings)
 # ---------------------------------------------------------
 with st.form(key="search_form"):
     question = st.text_input(
-        "Ask any question about Babcock University policies, programs, or uploaded bulletins:"
+        f"Welcome, {user_title}! Ask any question about Babcock University policies, programs, or the faculty/staff handbook:"
     )
     submitted = st.form_submit_button("Search & Answer", type="primary")
 
 if submitted and question.strip():
     with st.spinner("Searching Babcock knowledge base..."):
-        q_vec = embedder.encode([question], convert_to_numpy=True)
-        _, indices = index.search(q_vec, min(top_k, len(docs)))
+        # Expand abbreviations (AL, GA, HOD, FA, etc.) before vector search
+        search_query = expand_query(question)
+        q_vec = embedder.encode([search_query], convert_to_numpy=True)
+        distances, indices = index.search(q_vec, min(top_k, len(docs)))
+
+        # Auto-fetch from babcock.edu.ng/policies if local match is weak
+        if distances[0][0] > 1.25 and not st.session_state["web_synced"]:
+            with st.spinner("Information not found locally — checking babcock.edu.ng/policies..."):
+                web_docs = auto_fetch_babcock_policies("https://babcock.edu.ng/policies", max_pdfs=5)
+                st.session_state["web_synced"] = True
+                if web_docs:
+                    st.session_state["docs"].extend(web_docs)
+                    docs = st.session_state["docs"]
+                    texts = [d["text"] for d in docs]
+                    embeddings = embedder.encode(texts, convert_to_numpy=True)
+                    index = faiss.IndexFlatL2(embeddings.shape[1])
+                    index.add(embeddings)
+                    distances, indices = index.search(q_vec, min(top_k, len(docs)))
+                    st.info(f"Auto-indexed {len(web_docs)} passages from babcock.edu.ng to answer your question.")
+
         retrieved = [docs[i] for i in indices[0]]
         context = "\n\n".join([f"[{r['source']}]: {r['text']}" for r in retrieved])
 
@@ -216,14 +417,25 @@ if submitted and question.strip():
                             {
                                 "role": "system",
                                 "content": (
-                                    "You are the Babcock University Knowledge Base Assistant. "
-                                    "Answer the user's question accurately using the provided context. "
-                                    "Always cite the source document(s). If the exact answer is not "
-                                    "in the context, say 'Information not found in the current knowledge base. "
-                                    "Please upload the relevant bulletin or policy PDF.'"
+                                    "You are a warm, helpful, and knowledgeable Babcock University assistant. "
+                                    "Speak naturally and concisely—address the user's exact question directly first "
+                                    "(for example, if they ask 'Is an AL eligible for leave?', start with a clear, friendly "
+                                    "answer explaining how it applies to an Assistant Lecturer based on the context). "
+                                    "Recognize common university abbreviations: AL = Assistant Lecturer, GA = Graduate Assistant, "
+                                    "LII = Lecturer II, LI = Lecturer I, SL = Senior Lecturer, HOD = Head of Department, "
+                                    "FA = Failure due to Attendance, PG = Postgraduate. "
+                                    "Always ground your answer in the provided context and mention the source naturally "
+                                    "(e.g., 'According to the Faculty & Staff Handbook...'). If the exact detail isn't in "
+                                    "the context, politely say so and suggest checking with HR, the HOD, or uploading the "
+                                    "relevant policy PDF. "
+                                    f"Always address the user respectfully and end your response warmly using their preferred title: '{user_title}' "
+                                    f"(for example, '...I hope this helps, {user_title}.')."
                                 )
                             },
-                            {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {question}"}
+                            {
+                                "role": "user",
+                                "content": f"Context:\n{context}\n\nOriginal Question: {question}\nExpanded Terms: {search_query}"
+                            }
                         ],
                         "temperature": 0.1
                     },
@@ -231,9 +443,17 @@ if submitted and question.strip():
                 )
                 answer = resp.json()["choices"][0]["message"]["content"]
             except Exception as e:
-                answer = f"**API unavailable ({e}). Showing top matching excerpt ({retrieved[0]['source']}):**\n\n{retrieved[0]['text']}"
+                answer = (
+                    f"**API unavailable ({e}). Showing top matching excerpt ({retrieved[0]['source']}):**\n\n"
+                    f"{retrieved[0]['text']}\n\n"
+                    f"Please let me know if you need more details, {user_title}."
+                )
         else:
-            answer = f"**Top matching excerpt ({retrieved[0]['source']}):**\n\n{retrieved[0]['text']}"
+            answer = (
+                f"**Top matching excerpt ({retrieved[0]['source']}):**\n\n"
+                f"{retrieved[0]['text']}\n\n"
+                f"Please let me know if you need more details, {user_title}."
+            )
 
         st.subheader("Answer")
         st.write(answer)
@@ -242,3 +462,16 @@ if submitted and question.strip():
         for r in retrieved:
             with st.expander(f"📄 {r['source']}"):
                 st.write(r["text"])
+
+# ---------------------------------------------------------
+# FOOTER COPYRIGHT
+# ---------------------------------------------------------
+st.markdown(
+    """
+    <hr style="margin-top: 50px; margin-bottom: 10px;">
+    <p style="text-align: center; color: gray; font-size: 13px;">
+        © COSC947 NLP 2026. All Rights Reserved.
+    </p>
+    """,
+    unsafe_allow_html=True
+)
